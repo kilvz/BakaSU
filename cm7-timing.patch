@@ -104,7 +104,7 @@ index 6baa6cc..8cfe3eb 100644
  #endif
  
 diff --git a/kernel/policy/allowlist.c b/kernel/policy/allowlist.c
-index 1349435..47131fd 100644
+index 1349435..b349681 100644
 --- a/kernel/policy/allowlist.c
 +++ b/kernel/policy/allowlist.c
 @@ -84,6 +84,15 @@ struct perm_data {
@@ -146,7 +146,7 @@ index 1349435..47131fd 100644
 +bool ksu_is_allow_uid_for_current_fast(uid_t uid)
 +{
 +    if (likely(uid >= 10000 && uid < KSU_FAST_UID_MAX)) {
-+        if (unlikely(is_uid_manager(uid)))
++        if (unlikely(READ_ONCE(ksu_last_manager_appid) == (u16)uid))
 +            return true;
 +        return READ_ONCE(ksu_fast_allow_uids[uid]) != 0;
 +    }
