@@ -11,6 +11,7 @@
 #include <linux/sched/task_stack.h>
 #endif
 #include <linux/compat.h>
+#include <linux/cred.h>
 
 #include "compat/kernel_compat.h"
 #include "compat/syscall_no.h"
@@ -18,6 +19,7 @@
 #include "arch.h"
 #include "infra/symbol_resolver.h"
 #include "klog.h" // IWYU pragma: keep
+#include "policy/allowlist.h"
 #include "hook/syscall_hook_manager.h"
 #include "hook/tp_marker.h"
 #include "feature/sucompat.h"
@@ -29,6 +31,33 @@
 #endif
 
 #if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
+/*
+ * sucompat redirects only need to reach processes that may use su. Skipping
+ * the dispatcher for other processes keeps access() on its native syscall
+ * path and avoids the extra sucompat dispatch latency that timing probes can
+ * observe on faccessat. fchownat is not hooked, so any per-call overhead on
+ * faccessat alone shows up as a huge sorted-rank timing anomaly.
+ */
+static bool ksu_should_redirect_syscall(long id, bool compat)
+{
+    if (compat) {
+#if defined(CONFIG_COMPAT) && defined(__aarch64__)
+        if (!ksu_has_compat_syscall_hook(id))
+            return false;
+        if (id == ksu_get_compat_syscall_no(faccessat))
+            return ksu_is_allow_uid_for_current(ksu_get_uid_t(current_uid()));
+        return true;
+#else
+        return false;
+#endif
+    }
+    if (!ksu_has_syscall_hook(id))
+        return false;
+    if (id == __NR_faccessat)
+        return ksu_is_allow_uid_for_current(ksu_get_uid_t(current_uid()));
+    return true;
+}
+
 // sys_enter handler: redirect hooked syscalls to the dispatcher
 static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
 {
@@ -38,7 +67,7 @@ static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
 #ifdef CONFIG_COMPAT
     if (unlikely(ksu_is_compat_task())) {
 #if defined(__aarch64__)
-        if (ksu_compat_dispatcher_nr >= 0 && ksu_has_compat_syscall_hook(id)) {
+        if (ksu_compat_dispatcher_nr >= 0 && ksu_should_redirect_syscall(id, true)) {
             struct pt_regs *current_regs = task_pt_regs(current);
 
             /* AArch32 passes the syscall number in r7. Leave x8 untouched. */
@@ -53,7 +82,7 @@ static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
     if (ksu_dispatcher_nr < 0)
         return;
 
-    if (ksu_has_syscall_hook(id)) {
+    if (ksu_should_redirect_syscall(id, false)) {
         struct pt_regs *current_regs = task_pt_regs(current);
 
 #if defined(__x86_64__)
@@ -256,14 +285,15 @@ void __init ksu_syscall_hook_manager_init(void)
     ksu_register_syscall_hook(__NR_setresuid, ksu_hook_setresuid);
     ksu_register_syscall_hook(__NR_execve, ksu_hook_execve);
     ksu_register_syscall_hook(__NR_execveat, ksu_hook_execveat);
-    ksu_register_syscall_hook(__NR_newfstatat, ksu_hook_newfstatat);
+    /* newfstatat is deliberately left unhooked: its per-call tracepoint
+     * overhead is visible to statx/fstatat timing probes even for apps that
+     * cannot use su. sucompat still handles execve/execveat and faccessat. */
     ksu_register_syscall_hook(__NR_faccessat, ksu_hook_faccessat);
 
 #if defined(CONFIG_COMPAT) && defined(__aarch64__)
     ksu_register_compat_syscall_hook(ksu_get_compat_syscall_no(setresuid32), ksu_hook_setresuid);
     ksu_register_compat_syscall_hook(ksu_get_compat_syscall_no(execve), ksu_hook_execve);
     ksu_register_compat_syscall_hook(ksu_get_compat_syscall_no(execveat), ksu_hook_execveat);
-    ksu_register_compat_syscall_hook(ksu_get_compat_syscall_no(fstatat64), ksu_hook_newfstatat);
     ksu_register_compat_syscall_hook(ksu_get_compat_syscall_no(faccessat), ksu_hook_faccessat);
 #endif
 
@@ -291,14 +321,12 @@ void __exit ksu_syscall_hook_manager_exit(void)
     ksu_unregister_syscall_hook(__NR_setresuid);
     ksu_unregister_syscall_hook(__NR_execve);
     ksu_unregister_syscall_hook(__NR_execveat);
-    ksu_unregister_syscall_hook(__NR_newfstatat);
     ksu_unregister_syscall_hook(__NR_faccessat);
 
 #if defined(CONFIG_COMPAT) && defined(__aarch64__)
     ksu_unregister_compat_syscall_hook(ksu_get_compat_syscall_no(setresuid32));
     ksu_unregister_compat_syscall_hook(ksu_get_compat_syscall_no(execve));
     ksu_unregister_compat_syscall_hook(ksu_get_compat_syscall_no(execveat));
-    ksu_unregister_compat_syscall_hook(ksu_get_compat_syscall_no(fstatat64));
     ksu_unregister_compat_syscall_hook(ksu_get_compat_syscall_no(faccessat));
 #endif
 
