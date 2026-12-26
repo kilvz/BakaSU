@@ -1,5 +1,83 @@
+diff --git a/kernel/hook/arm64/syscall_hook.c b/kernel/hook/arm64/syscall_hook.c
+index 7a4ae2d..9a2de87 100644
+--- a/kernel/hook/arm64/syscall_hook.c
++++ b/kernel/hook/arm64/syscall_hook.c
+@@ -27,12 +27,28 @@ syscall_fn_t *ksu_compat_syscall_table = NULL;
+ int ksu_compat_dispatcher_nr = -1;
+ #endif
+ 
++// Original syscall table entries for directly patched syscalls.  The
++// tracepoint dispatcher leaves sys_call_table untouched, but direct table
++// hooks replace the entry; ksu_call_syscall() must still be able to invoke
++// the original handler from inside those wrappers without recursing.
++static syscall_fn_t direct_syscalls[__NR_syscalls];
++#ifdef CONFIG_COMPAT
++static syscall_fn_t compat_direct_syscalls[__NR_compat_syscalls];
++#endif
++
+ long __nocfi ksu_call_syscall(int nr, const struct pt_regs *regs)
+ {
+ #ifdef CONFIG_COMPAT
+-    if (is_compat_task())
++    if (is_compat_task()) {
++        syscall_fn_t orig = READ_ONCE(compat_direct_syscalls[nr]);
++        if (orig)
++            return orig(regs);
+         return ksu_compat_syscall_table[nr](regs);
++    }
+ #endif
++    syscall_fn_t orig = READ_ONCE(direct_syscalls[nr]);
++    if (orig)
++        return orig(regs);
+     return ksu_syscall_table[nr](regs);
+ }
+ 
+@@ -133,6 +149,7 @@ void ksu_syscall_table_hook(int nr, syscall_fn_t fn, syscall_fn_t *old)
+         }
+     }
+ 
++    WRITE_ONCE(direct_syscalls[nr], orig);
+     patch_syscall_table(nr, fn);
+ 
+     mutex_unlock(&hooked_entries_lock);
+@@ -175,6 +192,7 @@ void ksu_compat_syscall_table_hook(int nr, syscall_fn_t fn, syscall_fn_t *old)
+         }
+     }
+ 
++    WRITE_ONCE(compat_direct_syscalls[nr], orig);
+     patch_compat_syscall_table(nr, fn);
+ 
+     mutex_unlock(&hooked_entries_lock);
+@@ -196,6 +214,7 @@ void ksu_syscall_table_unhook(int nr)
+     for (i = 0; i < hooked_count; i++) {
+         if (hooked_entries[i].nr == nr) {
+             patch_syscall_table(nr, hooked_entries[i].orig);
++            WRITE_ONCE(direct_syscalls[nr], NULL);
+             // Remove entry by swapping with last
+             hooked_entries[i] = hooked_entries[--hooked_count];
+             mutex_unlock(&hooked_entries_lock);
+@@ -225,6 +244,7 @@ void ksu_compat_syscall_table_unhook(int nr)
+     for (i = 0; i < compat_hooked_count; i++) {
+         if (hooked_compat_entries[i].nr == nr) {
+             patch_compat_syscall_table(nr, hooked_compat_entries[i].orig);
++            WRITE_ONCE(compat_direct_syscalls[nr], NULL);
+             // Remove entry by swapping with last
+             hooked_compat_entries[i] = hooked_compat_entries[--compat_hooked_count];
+             mutex_unlock(&hooked_entries_lock);
+@@ -516,8 +536,11 @@ clear_state:
+     // (done by ksu_syscall_hook_manager_exit before calling us), so no new
+     // dispatches will occur.
+     memset(syscall_hooks, 0, sizeof(syscall_hooks));
++    memset(direct_syscalls, 0, sizeof(direct_syscalls));
+     ksu_dispatcher_nr = -1;
+ #ifdef CONFIG_COMPAT
++    memset(compat_syscall_hooks, 0, sizeof(compat_syscall_hooks));
++    memset(compat_direct_syscalls, 0, sizeof(compat_direct_syscalls));
+     ksu_compat_dispatcher_nr = -1;
+ #endif
+ 
 diff --git a/kernel/hook/syscall_hook_manager.c b/kernel/hook/syscall_hook_manager.c
-index 6baa6cc..6a6f0f2 100644
+index 6baa6cc..7eb1297 100644
 --- a/kernel/hook/syscall_hook_manager.c
 +++ b/kernel/hook/syscall_hook_manager.c
 @@ -11,6 +11,7 @@
@@ -18,7 +96,7 @@ index 6baa6cc..6a6f0f2 100644
  #include "hook/syscall_hook_manager.h"
  #include "hook/tp_marker.h"
  #include "feature/sucompat.h"
-@@ -29,6 +31,33 @@
+@@ -29,8 +31,35 @@
  #endif
  
  #if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
@@ -29,7 +107,7 @@ index 6baa6cc..6a6f0f2 100644
 + * observe on faccessat. fchownat is not hooked, so any per-call overhead on
 + * faccessat alone shows up as a huge sorted-rank timing anomaly.
 + */
-+static bool ksu_should_redirect_syscall(long id, bool compat)
++static bool __maybe_unused ksu_should_redirect_syscall(long id, bool compat)
 +{
 +    if (compat) {
 +#if defined(CONFIG_COMPAT) && defined(__aarch64__)
@@ -50,8 +128,11 @@ index 6baa6cc..6a6f0f2 100644
 +}
 +
  // sys_enter handler: redirect hooked syscalls to the dispatcher
- static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
+-static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
++static void __maybe_unused ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
  {
+     if (!ksu_task_marked(current))
+         return;
 @@ -38,7 +67,7 @@ static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
  #ifdef CONFIG_COMPAT
      if (unlikely(ksu_is_compat_task())) {
@@ -70,7 +151,86 @@ index 6baa6cc..6a6f0f2 100644
          struct pt_regs *current_regs = task_pt_regs(current);
  
  #if defined(__x86_64__)
-@@ -256,15 +285,15 @@ void __init ksu_syscall_hook_manager_init(void)
+@@ -228,10 +257,70 @@ static inline void remove_tp_probes(void)
+ }
+ #endif
+ 
++#if defined(__aarch64__)
++static long ksu_direct_sys_setresuid(const struct pt_regs *regs)
++{
++    return ksu_hook_setresuid(__NR_setresuid, regs);
++}
++
++static long ksu_direct_sys_execve(const struct pt_regs *regs)
++{
++    return ksu_hook_execve(__NR_execve, regs);
++}
++
++static long ksu_direct_sys_execveat(const struct pt_regs *regs)
++{
++    return ksu_hook_execveat(__NR_execveat, regs);
++}
++
++#ifdef CONFIG_COMPAT
++static long ksu_direct_compat_setresuid32(const struct pt_regs *regs)
++{
++    return ksu_hook_setresuid(ksu_get_compat_syscall_no(setresuid32), regs);
++}
++
++static long ksu_direct_compat_execve(const struct pt_regs *regs)
++{
++    return ksu_hook_execve(ksu_get_compat_syscall_no(execve), regs);
++}
++
++static long ksu_direct_compat_execveat(const struct pt_regs *regs)
++{
++    return ksu_hook_execveat(ksu_get_compat_syscall_no(execveat), regs);
++}
++#endif
++
++static void __init ksu_install_direct_syscall_hooks(void)
++{
++    ksu_syscall_table_hook(__NR_setresuid, ksu_direct_sys_setresuid, NULL);
++    ksu_syscall_table_hook(__NR_execve, ksu_direct_sys_execve, NULL);
++    ksu_syscall_table_hook(__NR_execveat, ksu_direct_sys_execveat, NULL);
++#ifdef CONFIG_COMPAT
++    ksu_compat_syscall_table_hook(ksu_get_compat_syscall_no(setresuid32),
++                                  ksu_direct_compat_setresuid32, NULL);
++    ksu_compat_syscall_table_hook(ksu_get_compat_syscall_no(execve),
++                                  ksu_direct_compat_execve, NULL);
++    ksu_compat_syscall_table_hook(ksu_get_compat_syscall_no(execveat),
++                                  ksu_direct_compat_execveat, NULL);
++#endif
++    pr_info("hook_manager: direct syscall table hooks installed\n");
++}
++#endif
++
+ static void __init ksu_register_sys_enter(void)
+ {
+     int ret;
+ 
++#if defined(__aarch64__)
++    /*
++     * Do not register the sys_enter tracepoint on arm64.  Even an unhooked
++     * tracepoint callback runs on every syscall for marked tasks and adds
++     * enough latency to trip faccessat(48)/fchownat(54) timing probes.
++     * Patch only the three needed syscall table entries instead.
++     */
++    ksu_install_direct_syscall_hooks();
++    return;
++#else
+     init_tp_probes();
+     ksu_mark_running_process();
+     ret = register_trace_prio_sys_enter(ksu_sys_enter_handler, NULL, INT_MIN);
+@@ -245,6 +334,7 @@ static void __init ksu_register_sys_enter(void)
+     sys_enter_registered = true;
+     start_tp_tracking();
+     pr_info("hook_manager: sys_enter tracepoint registered\n");
++#endif
+ }
+ #endif
+ 
+@@ -256,15 +346,15 @@ void __init ksu_syscall_hook_manager_init(void)
      ksu_register_syscall_hook(__NR_setresuid, ksu_hook_setresuid);
      ksu_register_syscall_hook(__NR_execve, ksu_hook_execve);
      ksu_register_syscall_hook(__NR_execveat, ksu_hook_execveat);
@@ -90,7 +250,7 @@ index 6baa6cc..6a6f0f2 100644
  #endif
  
  #if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
-@@ -291,15 +320,11 @@ void __exit ksu_syscall_hook_manager_exit(void)
+@@ -291,15 +381,11 @@ void __exit ksu_syscall_hook_manager_exit(void)
      ksu_unregister_syscall_hook(__NR_setresuid);
      ksu_unregister_syscall_hook(__NR_execve);
      ksu_unregister_syscall_hook(__NR_execveat);
