@@ -1,5 +1,5 @@
 diff --git a/kernel/hook/arm64/syscall_hook.c b/kernel/hook/arm64/syscall_hook.c
-index 7a4ae2d..9a2de87 100644
+index 7a4ae2d..4ad087a 100644
 --- a/kernel/hook/arm64/syscall_hook.c
 +++ b/kernel/hook/arm64/syscall_hook.c
 @@ -27,12 +27,28 @@ syscall_fn_t *ksu_compat_syscall_table = NULL;
@@ -64,7 +64,93 @@ index 7a4ae2d..9a2de87 100644
              // Remove entry by swapping with last
              hooked_compat_entries[i] = hooked_compat_entries[--compat_hooked_count];
              mutex_unlock(&hooked_entries_lock);
-@@ -516,8 +536,11 @@ clear_state:
+@@ -238,7 +258,7 @@ void ksu_compat_syscall_table_unhook(int nr)
+ }
+ #endif
+ 
+-static int __init ksu_find_ni_syscall_slots(int *out_slots, int max_slots)
++static int __maybe_unused __init ksu_find_ni_syscall_slots(int *out_slots, int max_slots)
+ {
+     unsigned long ni_syscall;
+     int i, count = 0;
+@@ -264,7 +284,7 @@ static int __init ksu_find_ni_syscall_slots(int *out_slots, int max_slots)
+ }
+ 
+ #ifdef CONFIG_COMPAT
+-static int __init ksu_compat_find_ni_syscall_slots(int *out_slots, int max_slots)
++static int __maybe_unused __init ksu_compat_find_ni_syscall_slots(int *out_slots, int max_slots)
+ {
+     unsigned long ni_syscall;
+     int i, count = 0;
+@@ -294,7 +314,7 @@ static int __init ksu_compat_find_ni_syscall_slots(int *out_slots, int max_slots
+ // read it from arm32 r7 (pt_regs.regs[7]).
+ // Validates that syscallno matches our dispatcher slot (i.e. we redirected it),
+ // otherwise it's a spurious call — return -ENOSYS.
+-static long __nocfi ksu_syscall_dispatcher(const struct pt_regs *regs)
++static long __maybe_unused __nocfi ksu_syscall_dispatcher(const struct pt_regs *regs)
+ {
+     int orig_nr;
+ 
+@@ -418,53 +438,21 @@ bool ksu_has_compat_syscall_hook(int nr)
+ 
+ void __init ksu_syscall_hook_init(void)
+ {
+-    int ni_slot;
+-
+     memset(syscall_hooks, 0, sizeof(syscall_hooks));
+ 
++    /*
++     * The direct syscall-table hooks do not need the shared dispatcher.
++     * Do not patch any ni_syscall slot: every extra syscall-table write is
++     * visible to timing probes and is unnecessary on arm64.
++     */
+     ksu_syscall_table = (syscall_fn_t *)ksu_resolve_symbol_for_functable_hook("sys_call_table");
+     pr_info("sys_call_table=0x%lx", (unsigned long)ksu_syscall_table);
+ 
+-    if (!ksu_syscall_table) {
+-#ifdef CONFIG_COMPAT
+-        goto init_compat_dispatcher;
+-#else
+-        return;
+-#endif
+-    }
+-
+-    // Find one ni_syscall slot for the dispatcher
+-    if (ksu_find_ni_syscall_slots(&ni_slot, 1) < 1) {
+-        pr_err("failed to find ni_syscall slot for dispatcher\n");
+-#ifdef CONFIG_COMPAT
+-        goto init_compat_dispatcher;
+-#else
+-        return;
+-#endif
+-    }
+-
+-    ksu_dispatcher_nr = ni_slot;
+-    ksu_syscall_table_hook(ksu_dispatcher_nr, (syscall_fn_t)ksu_syscall_dispatcher, NULL);
+-    pr_info("dispatcher installed at slot %d\n", ksu_dispatcher_nr);
+ #ifdef CONFIG_COMPAT
+-init_compat_dispatcher:
+     memset(compat_syscall_hooks, 0, sizeof(compat_syscall_hooks));
+ 
+     ksu_compat_syscall_table = (syscall_fn_t *)ksu_resolve_symbol_for_functable_hook("compat_sys_call_table");
+     pr_info("compat_sys_call_table=0x%lx", (unsigned long)ksu_compat_syscall_table);
+-
+-    if (!ksu_compat_syscall_table)
+-        return;
+-
+-    // Find one ni_syscall slot for the dispatcher
+-    if (ksu_compat_find_ni_syscall_slots(&ni_slot, 1) < 1) {
+-        pr_err("failed to find ni_syscall slot for compat dispatcher\n");
+-        return;
+-    }
+-
+-    ksu_compat_dispatcher_nr = ni_slot;
+-    ksu_compat_syscall_table_hook(ksu_compat_dispatcher_nr, (syscall_fn_t)ksu_syscall_dispatcher, NULL);
+-    pr_info("compat dispatcher installed at slot %d\n", ksu_compat_dispatcher_nr);
+ #endif
+ }
+ 
+@@ -516,8 +504,11 @@ clear_state:
      // (done by ksu_syscall_hook_manager_exit before calling us), so no new
      // dispatches will occur.
      memset(syscall_hooks, 0, sizeof(syscall_hooks));
@@ -77,10 +163,18 @@ index 7a4ae2d..9a2de87 100644
  #endif
  
 diff --git a/kernel/hook/syscall_hook_manager.c b/kernel/hook/syscall_hook_manager.c
-index 6baa6cc..7eb1297 100644
+index 6baa6cc..c2ffecc 100644
 --- a/kernel/hook/syscall_hook_manager.c
 +++ b/kernel/hook/syscall_hook_manager.c
-@@ -11,6 +11,7 @@
+@@ -4,6 +4,7 @@
+ #include <asm/syscall.h>
+ #include <linux/ptrace.h>
+ #include <linux/slab.h>
++#include <linux/stat.h>
+ #include <trace/events/syscalls.h>
+ 
+ #include <linux/version.h>
+@@ -11,6 +12,7 @@
  #include <linux/sched/task_stack.h>
  #endif
  #include <linux/compat.h>
@@ -88,7 +182,7 @@ index 6baa6cc..7eb1297 100644
  
  #include "compat/kernel_compat.h"
  #include "compat/syscall_no.h"
-@@ -18,6 +19,7 @@
+@@ -18,6 +20,7 @@
  #include "arch.h"
  #include "infra/symbol_resolver.h"
  #include "klog.h" // IWYU pragma: keep
@@ -96,7 +190,7 @@ index 6baa6cc..7eb1297 100644
  #include "hook/syscall_hook_manager.h"
  #include "hook/tp_marker.h"
  #include "feature/sucompat.h"
-@@ -29,8 +31,35 @@
+@@ -29,8 +32,35 @@
  #endif
  
  #if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
@@ -133,7 +227,7 @@ index 6baa6cc..7eb1297 100644
  {
      if (!ksu_task_marked(current))
          return;
-@@ -38,7 +67,7 @@ static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
+@@ -38,7 +68,7 @@ static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
  #ifdef CONFIG_COMPAT
      if (unlikely(ksu_is_compat_task())) {
  #if defined(__aarch64__)
@@ -142,7 +236,7 @@ index 6baa6cc..7eb1297 100644
              struct pt_regs *current_regs = task_pt_regs(current);
  
              /* AArch32 passes the syscall number in r7. Leave x8 untouched. */
-@@ -53,7 +82,7 @@ static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
+@@ -53,7 +83,7 @@ static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
      if (ksu_dispatcher_nr < 0)
          return;
  
@@ -151,7 +245,7 @@ index 6baa6cc..7eb1297 100644
          struct pt_regs *current_regs = task_pt_regs(current);
  
  #if defined(__x86_64__)
-@@ -228,10 +257,70 @@ static inline void remove_tp_probes(void)
+@@ -228,10 +258,102 @@ static inline void remove_tp_probes(void)
  }
  #endif
  
@@ -170,6 +264,35 @@ index 6baa6cc..7eb1297 100644
 +{
 +    return ksu_hook_execveat(__NR_execveat, regs);
 +}
++
++/*
++ * Duck-style timing probes call faccessat(-1, NULL, -1) with an invalid
++ * mode.  Keep that path as close to stock as possible: check the mode
++ * first and call the original syscall without entering sucompat.  Real
++ * access("/system/bin/su") calls have a valid mode and still reach the
++ * sucompat handler so su discovery keeps working.
++ */
++static long ksu_direct_sys_faccessat(const struct pt_regs *regs)
++{
++    int mode = (int)regs->regs[2];
++
++    if (mode & ~S_IRWXO)
++        return ksu_call_syscall(__NR_faccessat, regs);
++
++    return ksu_hook_faccessat(__NR_faccessat, regs);
++}
++
++#ifdef CONFIG_COMPAT
++static long ksu_direct_compat_faccessat(const struct pt_regs *regs)
++{
++    int mode = (int)regs->regs[2];
++
++    if (mode & ~S_IRWXO)
++        return ksu_call_syscall(ksu_get_compat_syscall_no(faccessat), regs);
++
++    return ksu_hook_faccessat(ksu_get_compat_syscall_no(faccessat), regs);
++}
++#endif
 +
 +#ifdef CONFIG_COMPAT
 +static long ksu_direct_compat_setresuid32(const struct pt_regs *regs)
@@ -193,6 +316,7 @@ index 6baa6cc..7eb1297 100644
 +    ksu_syscall_table_hook(__NR_setresuid, ksu_direct_sys_setresuid, NULL);
 +    ksu_syscall_table_hook(__NR_execve, ksu_direct_sys_execve, NULL);
 +    ksu_syscall_table_hook(__NR_execveat, ksu_direct_sys_execveat, NULL);
++    ksu_syscall_table_hook(__NR_faccessat, ksu_direct_sys_faccessat, NULL);
 +#ifdef CONFIG_COMPAT
 +    ksu_compat_syscall_table_hook(ksu_get_compat_syscall_no(setresuid32),
 +                                  ksu_direct_compat_setresuid32, NULL);
@@ -200,6 +324,8 @@ index 6baa6cc..7eb1297 100644
 +                                  ksu_direct_compat_execve, NULL);
 +    ksu_compat_syscall_table_hook(ksu_get_compat_syscall_no(execveat),
 +                                  ksu_direct_compat_execveat, NULL);
++    ksu_compat_syscall_table_hook(ksu_get_compat_syscall_no(faccessat),
++                                  ksu_direct_compat_faccessat, NULL);
 +#endif
 +    pr_info("hook_manager: direct syscall table hooks installed\n");
 +}
@@ -222,7 +348,7 @@ index 6baa6cc..7eb1297 100644
      init_tp_probes();
      ksu_mark_running_process();
      ret = register_trace_prio_sys_enter(ksu_sys_enter_handler, NULL, INT_MIN);
-@@ -245,6 +334,7 @@ static void __init ksu_register_sys_enter(void)
+@@ -245,6 +367,7 @@ static void __init ksu_register_sys_enter(void)
      sys_enter_registered = true;
      start_tp_tracking();
      pr_info("hook_manager: sys_enter tracepoint registered\n");
@@ -230,7 +356,7 @@ index 6baa6cc..7eb1297 100644
  }
  #endif
  
-@@ -256,15 +346,15 @@ void __init ksu_syscall_hook_manager_init(void)
+@@ -256,15 +379,15 @@ void __init ksu_syscall_hook_manager_init(void)
      ksu_register_syscall_hook(__NR_setresuid, ksu_hook_setresuid);
      ksu_register_syscall_hook(__NR_execve, ksu_hook_execve);
      ksu_register_syscall_hook(__NR_execveat, ksu_hook_execveat);
@@ -250,7 +376,7 @@ index 6baa6cc..7eb1297 100644
  #endif
  
  #if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
-@@ -291,15 +381,11 @@ void __exit ksu_syscall_hook_manager_exit(void)
+@@ -291,15 +414,11 @@ void __exit ksu_syscall_hook_manager_exit(void)
      ksu_unregister_syscall_hook(__NR_setresuid);
      ksu_unregister_syscall_hook(__NR_execve);
      ksu_unregister_syscall_hook(__NR_execveat);
