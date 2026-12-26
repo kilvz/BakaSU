@@ -1,5 +1,5 @@
 diff --git a/kernel/hook/syscall_hook_manager.c b/kernel/hook/syscall_hook_manager.c
-index 6baa6cc..8cfe3eb 100644
+index 6baa6cc..6a6f0f2 100644
 --- a/kernel/hook/syscall_hook_manager.c
 +++ b/kernel/hook/syscall_hook_manager.c
 @@ -11,6 +11,7 @@
@@ -70,39 +70,42 @@ index 6baa6cc..8cfe3eb 100644
          struct pt_regs *current_regs = task_pt_regs(current);
  
  #if defined(__x86_64__)
-@@ -256,14 +285,15 @@ void __init ksu_syscall_hook_manager_init(void)
+@@ -256,15 +285,15 @@ void __init ksu_syscall_hook_manager_init(void)
      ksu_register_syscall_hook(__NR_setresuid, ksu_hook_setresuid);
      ksu_register_syscall_hook(__NR_execve, ksu_hook_execve);
      ksu_register_syscall_hook(__NR_execveat, ksu_hook_execveat);
 -    ksu_register_syscall_hook(__NR_newfstatat, ksu_hook_newfstatat);
-+    /* newfstatat is deliberately left unhooked: its per-call tracepoint
-+     * overhead is visible to statx/fstatat timing probes even for apps that
-+     * cannot use su. sucompat still handles execve/execveat and faccessat. */
-     ksu_register_syscall_hook(__NR_faccessat, ksu_hook_faccessat);
+-    ksu_register_syscall_hook(__NR_faccessat, ksu_hook_faccessat);
++    /* newfstatat and faccessat are deliberately left unhooked: their
++     * per-call tracepoint overhead is visible to timing probes even for apps
++     * that cannot use su. sucompat still handles execve/execveat for su. */
++    /* leave faccessat unhooked for timing parity with fchownat */
  
  #if defined(CONFIG_COMPAT) && defined(__aarch64__)
      ksu_register_compat_syscall_hook(ksu_get_compat_syscall_no(setresuid32), ksu_hook_setresuid);
      ksu_register_compat_syscall_hook(ksu_get_compat_syscall_no(execve), ksu_hook_execve);
      ksu_register_compat_syscall_hook(ksu_get_compat_syscall_no(execveat), ksu_hook_execveat);
 -    ksu_register_compat_syscall_hook(ksu_get_compat_syscall_no(fstatat64), ksu_hook_newfstatat);
-     ksu_register_compat_syscall_hook(ksu_get_compat_syscall_no(faccessat), ksu_hook_faccessat);
+-    ksu_register_compat_syscall_hook(ksu_get_compat_syscall_no(faccessat), ksu_hook_faccessat);
  #endif
  
-@@ -291,14 +321,12 @@ void __exit ksu_syscall_hook_manager_exit(void)
+ #if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
+@@ -291,15 +320,11 @@ void __exit ksu_syscall_hook_manager_exit(void)
      ksu_unregister_syscall_hook(__NR_setresuid);
      ksu_unregister_syscall_hook(__NR_execve);
      ksu_unregister_syscall_hook(__NR_execveat);
 -    ksu_unregister_syscall_hook(__NR_newfstatat);
-     ksu_unregister_syscall_hook(__NR_faccessat);
+-    ksu_unregister_syscall_hook(__NR_faccessat);
  
  #if defined(CONFIG_COMPAT) && defined(__aarch64__)
      ksu_unregister_compat_syscall_hook(ksu_get_compat_syscall_no(setresuid32));
      ksu_unregister_compat_syscall_hook(ksu_get_compat_syscall_no(execve));
      ksu_unregister_compat_syscall_hook(ksu_get_compat_syscall_no(execveat));
 -    ksu_unregister_compat_syscall_hook(ksu_get_compat_syscall_no(fstatat64));
-     ksu_unregister_compat_syscall_hook(ksu_get_compat_syscall_no(faccessat));
+-    ksu_unregister_compat_syscall_hook(ksu_get_compat_syscall_no(faccessat));
  #endif
  
+     ksu_syscall_hook_exit();
 diff --git a/kernel/policy/allowlist.c b/kernel/policy/allowlist.c
 index 1349435..b349681 100644
 --- a/kernel/policy/allowlist.c
